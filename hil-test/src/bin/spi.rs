@@ -708,6 +708,411 @@ mod tests {
         }
     }
 
+    #[cfg(all(spi_master_has_dma_segmented_transfer, spi_master_version = "3"))]
+    #[derive(Clone, Copy)]
+    struct TestSegment {
+        registers: [u32; 8],
+        next_user: u32,
+    }
+
+    #[cfg(all(spi_master_has_dma_segmented_transfer, spi_master_version = "3"))]
+    struct SegmentedTestClock;
+
+    #[cfg(all(spi_master_has_dma_segmented_transfer, spi_master_version = "3"))]
+    impl SegmentedTestClock {
+        fn new() -> Self {
+            use esp_hal::clock::ll::{ClockTree, SpiInstance};
+            ClockTree::with(|clocks| SpiInstance::Spi2.request_function_clock(clocks));
+            Self
+        }
+    }
+
+    #[cfg(all(spi_master_has_dma_segmented_transfer, spi_master_version = "3"))]
+    impl Drop for SegmentedTestClock {
+        fn drop(&mut self) {
+            use esp_hal::clock::ll::{ClockTree, SpiInstance};
+            ClockTree::with(|clocks| SpiInstance::Spi2.release_function_clock(clocks));
+        }
+    }
+
+    #[cfg(all(spi_master_has_dma_segmented_transfer, spi_master_version = "3"))]
+    impl TestSegment {
+        fn encode(
+            &self,
+            magic_value: u8,
+            last: bool,
+            previous: Option<&Self>,
+            output: &mut [u8],
+        ) -> usize {
+            let mut values = self.registers;
+            values[3] = if last {
+                self.registers[3]
+            } else {
+                self.next_user
+            };
+            let mut bitmap = 1u32 << 3;
+            for (i, value) in values.iter().enumerate() {
+                if previous.is_none_or(|p| p.registers[i] != *value) {
+                    bitmap |= 1 << i;
+                }
+            }
+            let size = (1 + bitmap.count_ones() as usize) * 4;
+            assert!(output.len() >= size);
+            output[..4].copy_from_slice(&(bitmap | (u32::from(magic_value) << 28)).to_le_bytes());
+            let mut offset = 4;
+            for (i, value) in values.iter().enumerate() {
+                if bitmap & (1 << i) != 0 {
+                    output[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+                    offset += 4;
+                }
+            }
+            size
+        }
+    }
+
+    #[cfg(all(spi_master_has_dma_segmented_transfer, spi_master_version = "3"))]
+    fn capture_test_segment() -> TestSegment {
+        let _clock = SegmentedTestClock::new();
+        let regs = SPI2::regs();
+        regs.user().modify(|_, w| w.usr_conf_nxt().clear_bit());
+        let registers = [
+            regs.addr().read().bits(),
+            regs.ctrl().read().bits(),
+            regs.clock().read().bits(),
+            regs.user().read().bits(),
+            regs.user1().read().bits(),
+            regs.user2().read().bits(),
+            regs.ms_dlen().read().bits(),
+            regs.misc().read().bits(),
+        ];
+        let next_user = regs.user().modify(|_, w| w.usr_conf_nxt().set_bit());
+        regs.user().modify(|_, w| w.usr_conf_nxt().clear_bit());
+        TestSegment {
+            registers,
+            next_user,
+        }
+    }
+
+    #[cfg(all(spi_master_has_dma_segmented_transfer, spi_master_version = "3"))]
+    fn full_duplex_test_segment(
+        spi: &mut SpiDma<'static, Blocking>,
+        config: &Config,
+        bytes_to_read: usize,
+        bytes_to_write: usize,
+    ) -> TestSegment {
+        let _clock = SegmentedTestClock::new();
+        spi.apply_config(config).unwrap();
+        let regs = SPI2::regs();
+        regs.ctrl().modify(|_, w| {
+            w.fcmd_dual().clear_bit();
+            w.fcmd_quad().clear_bit();
+            w.faddr_dual().clear_bit();
+            w.faddr_quad().clear_bit();
+            w.fread_dual().clear_bit();
+            w.fread_quad().clear_bit()
+        });
+        regs.user().modify(|_, w| {
+            w.fwrite_dual().clear_bit();
+            w.fwrite_quad().clear_bit();
+            w.usr_miso().bit(bytes_to_read != 0);
+            w.usr_mosi().bit(bytes_to_write != 0);
+            w.doutdin().set_bit();
+            w.usr_command().clear_bit();
+            w.usr_addr().clear_bit();
+            w.usr_dummy().clear_bit();
+            w.sio().clear_bit();
+            w.usr_conf_nxt().clear_bit()
+        });
+        let data_bitlen = (bytes_to_read.max(bytes_to_write) * 8).saturating_sub(1) as u32;
+        regs.ms_dlen()
+            .write(|w| unsafe { w.ms_data_bitlen().bits(data_bitlen) });
+        capture_test_segment()
+    }
+
+    #[cfg(all(spi_master_has_dma_segmented_transfer, spi_master_version = "3"))]
+    fn half_duplex_test_segment(
+        is_write: bool,
+        command: Option<u16>,
+        address: Option<(u32, u8)>,
+        dummy: u8,
+        length: usize,
+    ) -> TestSegment {
+        let _clock = SegmentedTestClock::new();
+        let regs = SPI2::regs();
+        regs.ctrl().modify(|_, w| {
+            w.fcmd_dual().clear_bit();
+            w.fcmd_quad().clear_bit();
+            w.faddr_dual().clear_bit();
+            w.faddr_quad().clear_bit();
+            w.fread_dual().clear_bit();
+            w.fread_quad().clear_bit()
+        });
+        regs.user().modify(|_, w| {
+            w.fwrite_dual().clear_bit();
+            w.fwrite_quad().clear_bit();
+            w.usr_miso_highpart().clear_bit();
+            w.usr_mosi_highpart().clear_bit();
+            w.sio().clear_bit();
+            w.doutdin().clear_bit();
+            w.usr_miso().bit(!is_write);
+            w.usr_mosi().bit(is_write);
+            w.cs_hold().set_bit();
+            w.usr_dummy_idle().clear_bit();
+            w.usr_dummy().bit(dummy != 0);
+            w.usr_addr().bit(address.is_some());
+            w.usr_command().bit(command.is_some());
+            w.usr_conf_nxt().clear_bit()
+        });
+        regs.misc().write(|w| unsafe { w.bits(0) });
+        regs.slave().write(|w| unsafe { w.bits(0) });
+        regs.cmd().modify(|_, w| w.update().set_bit());
+        while regs.cmd().read().update().bit_is_set() {}
+        if let Some(command) = command {
+            regs.user2().modify(|_, w| unsafe {
+                w.usr_command_bitlen().bits(7);
+                w.usr_command_value().bits(command)
+            });
+        }
+        if let Some((address, width)) = address {
+            regs.user1()
+                .modify(|_, w| unsafe { w.usr_addr_bitlen().bits(width - 1) });
+            regs.addr()
+                .write(|w| unsafe { w.usr_addr_value().bits(address << (32 - width)) });
+        }
+        if dummy > 0 {
+            regs.user1()
+                .modify(|_, w| unsafe { w.usr_dummy_cyclelen().bits(dummy - 1) });
+        }
+        let data_bitlen = (length * 8).saturating_sub(1) as u32;
+        regs.ms_dlen()
+            .write(|w| unsafe { w.ms_data_bitlen().bits(data_bitlen) });
+        capture_test_segment()
+    }
+
+    #[cfg(all(spi_master_has_dma_segmented_transfer, spi_master_version = "3"))]
+    fn segmented_buffers(ctx: Context) -> (SpiDma<'static, Blocking>, DmaRxBuf, DmaTxBuf) {
+        let mut rx = DmaRxBuf::new(
+            DmaAlignedMut::new(ctx.rx_descriptors).unwrap(),
+            DmaAlignedMut::new(ctx.rx_buffer).unwrap(),
+        )
+        .unwrap();
+        let mut tx = DmaTxBuf::new(
+            DmaAlignedMut::new(ctx.tx_descriptors).unwrap(),
+            DmaAlignedMut::new(ctx.tx_buffer).unwrap(),
+        )
+        .unwrap();
+        let mut spi = ctx.spi.with_dma(ctx.dma_channel);
+        let first = full_duplex_test_segment(
+            &mut spi,
+            &Config::default().with_frequency(Rate::from_mhz(1)),
+            4,
+            4,
+        );
+        let second = full_duplex_test_segment(
+            &mut spi,
+            &Config::default()
+                .with_frequency(Rate::from_mhz(2))
+                .with_write_bit_order(esp_hal::spi::BitOrder::LsbFirst),
+            8,
+            8,
+        );
+        // A full-duplex final segment does not report segmented completion on S3 or C6.
+        // End with a configuration-only half-duplex segment instead.
+        let last = {
+            let _clock = SegmentedTestClock::new();
+            let _ = half_duplex_test_segment(true, None, None, 0, 0);
+            SPI2::regs().user().modify(|_, w| w.usr_mosi().clear_bit());
+            capture_test_segment()
+        };
+        let mut offset = first.encode(0xF, false, None, tx.as_mut_slice());
+        tx.as_mut_slice()[offset..offset + 4].copy_from_slice(&[1, 2, 3, 4]);
+        offset += 4;
+        offset += second.encode(0xF, false, Some(&first), &mut tx.as_mut_slice()[offset..]);
+        tx.as_mut_slice()[offset..offset + 8].copy_from_slice(&[5, 6, 7, 8, 9, 10, 11, 12]);
+        offset += 8;
+        offset += last.encode(0xF, true, Some(&second), &mut tx.as_mut_slice()[offset..]);
+        tx.set_length(offset);
+        rx.set_length(12);
+        // A regular transfer after this sequence must use the saved configuration.
+        spi.apply_config(&Config::default()).unwrap();
+        (spi, rx, tx)
+    }
+
+    #[test]
+    #[cfg(all(spi_master_has_dma_segmented_transfer, spi_master_version = "3"))]
+    fn test_segmented_transfer(ctx: Context) {
+        let (spi, rx, tx) = segmented_buffers(ctx);
+        let transfer = spi
+            .segmented_transfer(0xF, rx, tx)
+            .map_err(|e| e.0)
+            .unwrap();
+        let (result, spi, mut rx, mut tx) = transfer.wait();
+        result.unwrap();
+        let expected = [
+            1,
+            2,
+            3,
+            4,
+            5u8.reverse_bits(),
+            6u8.reverse_bits(),
+            7u8.reverse_bits(),
+            8u8.reverse_bits(),
+            9u8.reverse_bits(),
+            10u8.reverse_bits(),
+            11u8.reverse_bits(),
+            12u8.reverse_bits(),
+        ];
+        assert_eq!(&rx.as_slice()[..12], &expected);
+        tx.as_mut_slice()[..4].copy_from_slice(&[1, 2, 3, 4]);
+        tx.set_length(4);
+        rx.set_length(4);
+        let transfer = spi.transfer_buffers(4, rx, 4, tx).map_err(|e| e.0).unwrap();
+        let (_, (rx, _)) = transfer.wait();
+        assert_eq!(&rx.as_slice()[..4], &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    #[cfg(all(spi_master_has_dma_segmented_transfer, spi_master_version = "3"))]
+    async fn test_segmented_magic_error_and_retry(ctx: Context) {
+        use esp_hal::spi::master::SegmentedTransferError;
+        let (spi, rx, tx) = segmented_buffers(ctx);
+        let mut transfer = spi
+            .into_async()
+            .segmented_transfer(0, rx, tx)
+            .map_err(|e| e.0)
+            .unwrap();
+        assert_eq!(
+            transfer.wait_for_done().await,
+            Err(SegmentedTransferError::MagicMismatch)
+        );
+        let (result, spi, rx, tx) = transfer.wait();
+        assert_eq!(result, Err(SegmentedTransferError::MagicMismatch));
+        let mut transfer = spi
+            .segmented_transfer(0xF, rx, tx)
+            .map_err(|e| e.0)
+            .unwrap();
+        transfer.wait_for_done().await.unwrap();
+        let (result, _, rx, _) = transfer.wait();
+        result.unwrap();
+        assert_eq!(&rx.as_slice()[..4], &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    #[cfg(all(spi_master_has_dma_segmented_transfer, spi_master_version = "3"))]
+    fn test_segmented_cancel_and_retry(ctx: Context) {
+        use esp_hal::spi::master::SegmentedTransferError;
+        let (mut spi, mut rx, mut tx) = segmented_buffers(ctx);
+        let segment = full_duplex_test_segment(
+            &mut spi,
+            &Config::default().with_frequency(Rate::from_khz(100)),
+            16000,
+            16000,
+        );
+        let size = segment.encode(0xF, true, None, tx.as_mut_slice());
+        tx.as_mut_slice()[size..size + 16000].fill(0x5A);
+        tx.set_length(size + 16000);
+        rx.set_length(16000);
+        let mut transfer = spi
+            .segmented_transfer(0xF, rx, tx)
+            .map_err(|e| e.0)
+            .unwrap();
+        transfer.cancel();
+        let (result, spi, mut rx, mut tx) = transfer.wait();
+        assert_eq!(result, Err(SegmentedTransferError::Cancelled));
+        tx.as_mut_slice()[..4].fill(0xA5);
+        tx.set_length(4);
+        rx.set_length(4);
+        let transfer = spi.transfer_buffers(4, rx, 4, tx).map_err(|e| e.0).unwrap();
+        let (_, (rx, _)) = transfer.wait();
+        assert_eq!(&rx.as_slice()[..4], &[0xA5; 4]);
+    }
+
+    #[test]
+    #[cfg(all(spi_master_has_dma_segmented_transfer, spi_master_version = "3"))]
+    async fn test_segmented_truncated_payload(ctx: Context) {
+        use esp_hal::{dma::DmaError, spi::master::SegmentedTransferError};
+        let (mut spi, mut rx, mut tx) = segmented_buffers(ctx);
+        let segment = full_duplex_test_segment(&mut spi, &Config::default(), 16, 16);
+        let size = segment.encode(0xF, true, None, tx.as_mut_slice());
+        tx.set_length(size);
+        rx.set_length(16);
+        let mut transfer = spi
+            .into_async()
+            .segmented_transfer(0xF, rx, tx)
+            .map_err(|e| e.0)
+            .unwrap();
+        assert_eq!(
+            transfer.wait_for_done().await,
+            Err(SegmentedTransferError::Dma(DmaError::BufferTooSmall))
+        );
+    }
+
+    #[test]
+    #[cfg(all(spi_master_has_dma_segmented_transfer, spi_master_version = "3"))]
+    fn test_segmented_half_duplex_read(ctx: Context) {
+        let spi = ctx.spi.with_miso(Level::High).with_dma(ctx.dma_channel);
+        let mut rx = DmaRxBuf::new(
+            DmaAlignedMut::new(ctx.rx_descriptors).unwrap(),
+            DmaAlignedMut::new(ctx.rx_buffer).unwrap(),
+        )
+        .unwrap();
+        let mut tx = DmaTxBuf::new(
+            DmaAlignedMut::new(ctx.tx_descriptors).unwrap(),
+            DmaAlignedMut::new(ctx.tx_buffer).unwrap(),
+        )
+        .unwrap();
+        let first = half_duplex_test_segment(false, Some(0x9F), None, 0, 4);
+        let second = half_duplex_test_segment(false, None, Some((0x123456, 24)), 8, 8);
+        let mut size = first.encode(0xF, false, None, tx.as_mut_slice());
+        size += second.encode(0xF, true, Some(&first), &mut tx.as_mut_slice()[size..]);
+        tx.set_length(size);
+        rx.set_length(12);
+        let transfer = spi
+            .segmented_transfer(0xF, rx, tx)
+            .map_err(|e| e.0)
+            .unwrap();
+        let (result, _, rx, _) = transfer.wait();
+        result.unwrap();
+        assert_eq!(&rx.as_slice()[..12], &[0xFF; 12]);
+    }
+
+    #[test]
+    #[cfg(all(
+        spi_master_has_dma_segmented_transfer,
+        spi_master_version = "3",
+        pcnt_driver_supported
+    ))]
+    fn test_segmented_half_duplex_write(ctx: Context) {
+        let counter = set_up_pcnt!(ctx, sclk_input);
+        let spi = ctx.spi.with_dma(ctx.dma_channel);
+        let mut rx = DmaRxBuf::new(
+            DmaAlignedMut::new(ctx.rx_descriptors).unwrap(),
+            DmaAlignedMut::new(ctx.rx_buffer).unwrap(),
+        )
+        .unwrap();
+        let mut tx = DmaTxBuf::new(
+            DmaAlignedMut::new(ctx.tx_descriptors).unwrap(),
+            DmaAlignedMut::new(ctx.tx_buffer).unwrap(),
+        )
+        .unwrap();
+        let first = half_duplex_test_segment(true, Some(0x02), Some((0x1234, 16)), 8, 4);
+        let second = half_duplex_test_segment(true, None, None, 0, 8);
+        let mut size = first.encode(0xF, false, None, tx.as_mut_slice());
+        tx.as_mut_slice()[size..size + 4].fill(0x5A);
+        size += 4;
+        size += second.encode(0xF, true, Some(&first), &mut tx.as_mut_slice()[size..]);
+        tx.as_mut_slice()[size..size + 8].fill(0xA5);
+        tx.set_length(size + 8);
+        rx.set_length(0);
+        let transfer = spi
+            .segmented_transfer(0xF, rx, tx)
+            .map_err(|e| e.0)
+            .unwrap();
+        let (result, _, _, _) = transfer.wait();
+        result.unwrap();
+        assert_eq!(counter.value(), 128);
+    }
+
     #[test]
     #[cfg(any(spi_master_dma_engine = "AHB_GDMA", spi_master_dma_engine = "AXI_GDMA"))]
     fn test_dma_retries_after_tx_start_error(ctx: Context) {
